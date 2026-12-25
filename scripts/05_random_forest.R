@@ -1,19 +1,21 @@
 # Random forest on the feature table: holdout score, importance, association
 # matrix of the top variables, and one model for everyone vs one per group.
 # Needs outputs/features/learn_features.rds (scripts/04_build_features.R).
-# Run from the repo root: Rscript scripts/05_random_forest.R  (about 1.5 min)
+# Run from the repo root: Rscript scripts/05_random_forest.R  (a few minutes)
 #
 # Method
 #   1. Split learn 80/20 (stratified on the target). The 20% is only used to
 #      score the model.
 #   2. One ranger forest, default settings, fit on the 80%.
 #   3. R² on the 20%, overall and per group; out-of-bag R² as a check.
-#   4. Permutation importance, then the association matrix of the top
+#   4. Tuning of mtry and min_n by out-of-bag R² on the
+#      80%; best setting scored on the 20%.
+#   5. Permutation importance, then the association matrix of the top
 #      variables (plus the target), computed on the whole learn set.
-#   5. 5-fold cross-validation on the whole learn set: one forest for
+#   6. 5-fold cross-validation on the whole learn set: one forest for
 #      everyone vs one forest per group, on the same folds.
 #
-# Output: outputs/models/rf_{metrics.csv,importance.csv,importance.png,
+# Output: outputs/models/rf_{metrics.csv,tuning.csv,tuned_holdout.csv,importance.csv,importance.png,
 #         association.csv,association.png,group_cv_by_fold.csv,
 #         group_comparison.csv}
 
@@ -89,6 +91,34 @@ metrics <- rbind(
 )
 fwrite(metrics, file.path(out, "rf_metrics.csv"))
 print(metrics, digits = 3)
+
+# ---- Tuning: mtry, min_n ---------------------------------------------------
+# Scored by out-of-bag R² on the 80% (free cross-validation: each person is
+# predicted by the trees that did not see them). A log target was tested the
+# same way: no gain (best OOB R² 0.594 both ways), so the raw target is kept.
+grid <- CJ(mtry = c(10, 20, 30, 40, 50), min_n = c(5, 10, 20))
+grid[, oob_r2 := mapply(function(mt, mn) {
+  ranger(target ~ ., data = train, num.trees = 300, mtry = mt,
+         min.node.size = mn, respect.unordered.factors = "order",
+         num.threads = threads, seed = 27)$r.squared
+}, mtry, min_n)]
+setorder(grid, -oob_r2)
+fwrite(grid, file.path(out, "rf_tuning.csv"))
+print(grid, digits = 3)
+best <- grid[1]
+
+# Best setting refit on the 80% (500 trees), scored on the 20%.
+rf_best <- ranger(target ~ ., data = train, num.trees = 500,
+                  mtry = best$mtry, min.node.size = best$min_n,
+                  respect.unordered.factors = "order",
+                  num.threads = threads, seed = 27)
+hold[, pred_best := predict(rf_best, hold)$predictions]
+tuned <- rbind(
+  hold[, .(group = "all", default = r2(target, pred), tuned = r2(target, pred_best))],
+  hold[, .(default = r2(target, pred), tuned = r2(target, pred_best)), by = group]
+)
+fwrite(tuned, file.path(out, "rf_tuned_holdout.csv"))
+print(tuned, digits = 3)
 
 # ---- Importance ------------------------------------------------------------
 imp <- data.table(variable = names(rf$variable.importance),
@@ -188,7 +218,7 @@ ggsave(file.path(out, "rf_association.png"), p_cor, width = 10, height = 9,
 # - Per group: one forest per group, trained only on that group's
 #   training persons; columns that are constant inside the group (e.g.
 #   every job column for the retired) are dropped.
-# - Same ranger settings for both (500 trees, defaults), no tuning, so the
+# - Same ranger settings for both (500 trees, tuned mtry and min_n), so the
 #   only difference is the split by group.
 # - R² computed on the pooled out-of-fold predictions, per group and
 #   overall, plus the spread of the per-fold R² to judge if a gap is real.
@@ -201,8 +231,11 @@ d[, dec := cut(target, quantile(target, 0:10 / 10), include.lowest = TRUE),
 d[, fold := sample(rep_len(seq_len(k), .N)), by = .(group, dec)]
 d[, dec := NULL]
 
+# Tuned settings from the Tuning section; mtry capped at the number of
+# predictors (per-group tables have fewer columns).
 fit_rf <- function(train) {
   ranger(target ~ ., data = train, num.trees = 500,
+         mtry = min(best$mtry, ncol(train) - 1), min.node.size = best$min_n,
          respect.unordered.factors = "order",
          num.threads = threads, seed = 27)
 }
