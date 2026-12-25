@@ -1,7 +1,7 @@
-# Simple random forest on the feature table, then an association matrix of
-# its most important variables.
+# Random forest on the feature table: holdout score, importance, association
+# matrix of the top variables, and one model for everyone vs one per group.
 # Needs outputs/features/learn_features.rds (scripts/04_build_features.R).
-# Run from the repo root: Rscript scripts/05_random_forest.R
+# Run from the repo root: Rscript scripts/05_random_forest.R  (about 1.5 min)
 #
 # Method
 #   1. Split learn 80/20 (stratified on the target). The 20% is only used to
@@ -10,9 +10,12 @@
 #   3. R² on the 20%, overall and per group; out-of-bag R² as a check.
 #   4. Permutation importance, then the association matrix of the top
 #      variables (plus the target), computed on the whole learn set.
+#   5. 5-fold cross-validation on the whole learn set: one forest for
+#      everyone vs one forest per group, on the same folds.
 #
 # Output: outputs/models/rf_{metrics.csv,importance.csv,importance.png,
-#         association.csv,association.png}
+#         association.csv,association.png,group_cv_by_fold.csv,
+#         group_comparison.csv}
 
 suppressPackageStartupMessages({
   library(data.table)
@@ -23,9 +26,38 @@ out <- "outputs/models"
 dir.create(out, recursive = TRUE, showWarnings = FALSE)
 set.seed(27)
 n_top <- 15   # variables kept in the association matrix
+k <- 5        # cross-validation folds
+threads <- max(1, parallel::detectCores() - 1)
 
 # ---- Data ------------------------------------------------------------------
-source("scripts/05_rf_prep.R")
+# Preprocessing: rf_prep(raw) returns a copy of the feature table ready for ranger:
+#   - drops the id, the variables with hundreds of categories (job
+#     descriptions are kept through their N1/N2 groups), log copies (trees
+#     ignore monotone transforms) and Lambert X/Y (same as latitude/longitude);
+#   - ranger accepts no NA: numeric NA -> -1 (outside every real range, so a
+#     tree can isolate it), categorical NA -> level "unknown". job_info and
+#     retired_info still tell apart "does not exist" and "unknown". A fixed
+#     rule, nothing learned from the data, so it can be applied before any
+#     split.
+
+rf_drop <- c("person_id", "insee_code", "job_description",
+             "ret_job_description", "club", "job_log_salary",
+             "log_retirement_pay", "log_city_population", "X", "Y")
+
+rf_prep <- function(raw) {
+  d <- copy(raw)
+  d[, (intersect(rf_drop, names(d))) := NULL]
+  lgl <- names(d)[sapply(d, is.logical)]
+  d[, (lgl) := lapply(.SD, as.integer), .SDcols = lgl]
+  num <- setdiff(names(d)[sapply(d, is.numeric)], "target")
+  d[, (num) := lapply(.SD, function(x) fifelse(is.na(x), -1, x)),
+    .SDcols = num]
+  chr <- names(d)[sapply(d, is.character)]
+  d[, (chr) := lapply(.SD, function(x) factor(fifelse(is.na(x), "unknown", x))),
+    .SDcols = chr]
+  d
+}
+
 raw <- readRDS("outputs/features/learn_features.rds")
 d <- rf_prep(raw)
 
@@ -42,7 +74,7 @@ hold  <- d[-idx]
 rf <- ranger(target ~ ., data = train, num.trees = 500,
              importance = "permutation",
              respect.unordered.factors = "order",
-             num.threads = max(1, parallel::detectCores() - 1), seed = 27)
+             num.threads = threads, seed = 27)
 
 r2 <- function(y, p) 1 - sum((y - p)^2) / sum((y - mean(y))^2)
 hold[, pred := predict(rf, hold)$predictions]
@@ -116,9 +148,9 @@ assoc <- function(i, j) {
   cramer(x, y)
 }
 
-k <- length(vars)
-m <- matrix(1, k, k, dimnames = list(vars, vars))
-for (i in seq_len(k - 1)) for (j in (i + 1):k) {
+nv <- length(vars)
+m <- matrix(1, nv, nv, dimnames = list(vars, vars))
+for (i in seq_len(nv - 1)) for (j in (i + 1):nv) {
   m[i, j] <- m[j, i] <- assoc(vars[i], vars[j])
 }
 fwrite(as.data.table(m, keep.rownames = "variable"),
@@ -147,5 +179,98 @@ p_cor <- ggplot(long, aes(v1, v2, fill = value)) +
         plot.subtitle = element_text(size = 8))
 ggsave(file.path(out, "rf_association.png"), p_cor, width = 10, height = 9,
        dpi = 150, bg = "white")
+
+# ---- One model for everyone vs one per group -----------------------------
+# - 5-fold cross-validation on the whole learn set, folds stratified on
+#   group x target decile. Both approaches use exactly the same folds, so
+#   every person gets one out-of-fold prediction from each.
+# - Global: one forest on all training persons, with group as a column.
+# - Per group: one forest per group, trained only on that group's
+#   training persons; columns that are constant inside the group (e.g.
+#   every job column for the retired) are dropped.
+# - Same ranger settings for both (500 trees, defaults), no tuning, so the
+#   only difference is the split by group.
+# - R² computed on the pooled out-of-fold predictions, per group and
+#   overall, plus the spread of the per-fold R² to judge if a gap is real.
+
+d[, row := .I]  # d is the full prepared learn set from the Data section
+
+# Folds stratified on group x target decile.
+d[, dec := cut(target, quantile(target, 0:10 / 10), include.lowest = TRUE),
+  by = group]
+d[, fold := sample(rep_len(seq_len(k), .N)), by = .(group, dec)]
+d[, dec := NULL]
+
+fit_rf <- function(train) {
+  ranger(target ~ ., data = train, num.trees = 500,
+         respect.unordered.factors = "order",
+         num.threads = threads, seed = 27)
+}
+# Everything but the bookkeeping columns (row, fold, out-of-fold predictions).
+predictors <- function(x) setdiff(names(x), c("row", "fold", "pred_global",
+                                              "pred_group"))
+
+d[, `:=`(pred_global = NA_real_, pred_group = NA_real_)]
+groups <- levels(d$group)
+
+for (f in seq_len(k)) {
+  cat("Fold", f, "\n")
+  tr <- d[fold != f]; te <- d[fold == f]
+
+  m <- fit_rf(tr[, predictors(tr), with = FALSE])
+  d[te$row, pred_global := predict(m, te)$predictions]
+
+  for (g in groups) {
+    tg <- droplevels(tr[group == g])
+    keep <- predictors(tg)
+    keep <- keep[sapply(tg[, ..keep], function(x) length(unique(x)) > 1) |
+                   keep == "target"]
+    m <- fit_rf(tg[, ..keep])
+    eg <- te[group == g]
+    # Categories never seen in this group's training data would break
+    # predict(): map them to the most frequent training level.
+    for (v in keep[sapply(tg[, ..keep], is.factor)]) {
+      x <- as.character(eg[[v]])
+      x[!x %in% levels(tg[[v]])] <- names(which.max(table(tg[[v]])))
+      set(eg, j = v, value = factor(x, levels = levels(tg[[v]])))
+    }
+    d[eg$row, pred_group := predict(m, eg)$predictions]
+  }
+}
+
+r2 <- function(y, p) 1 - sum((y - p)^2) / sum((y - mean(y))^2)
+long <- melt(d[, .(group = as.character(group), fold, target,
+                   global = pred_global, per_group = pred_group)],
+             measure.vars = c("global", "per_group"),
+             variable.name = "approach", value.name = "pred")
+
+by_fold <- rbind(
+  long[, .(r2 = r2(target, pred)), by = .(approach, group, fold)],
+  long[, .(group = "all", r2 = r2(target, pred)), by = .(approach, fold)]
+)
+fwrite(by_fold, file.path(out, "rf_group_cv_by_fold.csv"))
+
+pooled <- rbind(
+  long[, .(n = .N, r2 = r2(target, pred),
+           rmse = sqrt(mean((target - pred)^2))), by = .(approach, group)],
+  long[, .(group = "all", n = .N, r2 = r2(target, pred),
+           rmse = sqrt(mean((target - pred)^2))), by = approach]
+)
+spread <- by_fold[, .(r2_fold_sd = sd(r2)), by = .(approach, group)]
+pooled <- merge(pooled, spread, by = c("approach", "group"))
+
+# Per-fold difference (per group minus global): a gap is only convincing if
+# it has the same sign in (almost) every fold.
+diff <- dcast(by_fold, group + fold ~ approach, value.var = "r2")
+diff <- diff[, .(mean_gain = mean(per_group - global),
+                 folds_better = sum(per_group > global)), by = group]
+
+comparison <- merge(dcast(pooled, group ~ approach,
+                          value.var = c("n", "r2", "r2_fold_sd")),
+                    diff, by = "group")
+comparison[, n_per_group := NULL]
+setnames(comparison, "n_global", "n")
+fwrite(comparison, file.path(out, "rf_group_comparison.csv"))
+print(comparison, digits = 3)
 
 cat("Written to", out, "\n")
