@@ -14,10 +14,13 @@
 #      variables (plus the target), computed on the whole learn set.
 #   6. 5-fold cross-validation on the whole learn set: one forest for
 #      everyone vs one forest per group, on the same folds.
+#   7. Hybrid (global model, own model for employees): CV performance, then
+#      fit on the whole learn set and predictions on the test set.
 #
 # Output: outputs/models/rf_{metrics.csv,tuning.csv,tuned_holdout.csv,importance.csv,importance.png,
 #         association.csv,association.png,group_cv_by_fold.csv,
-#         group_comparison.csv}
+#         group_comparison.csv,hybrid_cv.csv,hybrid_oof.rds},
+#         outputs/models/{predictions.csv,estimate.txt}
 
 suppressPackageStartupMessages({
   library(data.table)
@@ -241,7 +244,31 @@ fit_rf <- function(train) {
 }
 # Everything but the bookkeeping columns (row, fold, out-of-fold predictions).
 predictors <- function(x) setdiff(names(x), c("row", "fold", "pred_global",
-                                              "pred_group"))
+                                              "pred_group", "pred_hybrid"))
+
+# Model for one group: trained on that group only, without the columns
+# that are constant inside it (e.g. every job column for the retired).
+fit_group <- function(tr, g) {
+  tg <- droplevels(tr[group == g])
+  keep <- predictors(tg)
+  keep <- keep[sapply(tg[, ..keep], function(x) length(unique(x)) > 1) |
+                 keep == "target"]
+  list(model = fit_rf(tg[, ..keep]), data = tg[, ..keep])
+}
+# Categories never seen in the training data would break predict(): map
+# them to the most frequent training level.
+align_levels <- function(new, ref) {
+  new <- copy(new)
+  for (v in intersect(names(ref)[sapply(ref, is.factor)], names(new))) {
+    x <- as.character(new[[v]])
+    x[!x %in% levels(ref[[v]])] <- names(which.max(table(ref[[v]])))
+    set(new, j = v, value = factor(x, levels = levels(ref[[v]])))
+  }
+  new
+}
+predict_group <- function(gm, new) {
+  predict(gm$model, align_levels(new, gm$data))$predictions
+}
 
 d[, `:=`(pred_global = NA_real_, pred_group = NA_real_)]
 groups <- levels(d$group)
@@ -254,24 +281,11 @@ for (f in seq_len(k)) {
   d[te$row, pred_global := predict(m, te)$predictions]
 
   for (g in groups) {
-    tg <- droplevels(tr[group == g])
-    keep <- predictors(tg)
-    keep <- keep[sapply(tg[, ..keep], function(x) length(unique(x)) > 1) |
-                   keep == "target"]
-    m <- fit_rf(tg[, ..keep])
     eg <- te[group == g]
-    # Categories never seen in this group's training data would break
-    # predict(): map them to the most frequent training level.
-    for (v in keep[sapply(tg[, ..keep], is.factor)]) {
-      x <- as.character(eg[[v]])
-      x[!x %in% levels(tg[[v]])] <- names(which.max(table(tg[[v]])))
-      set(eg, j = v, value = factor(x, levels = levels(tg[[v]])))
-    }
-    d[eg$row, pred_group := predict(m, eg)$predictions]
+    d[eg$row, pred_group := predict_group(fit_group(tr, g), eg)]
   }
 }
 
-r2 <- function(y, p) 1 - sum((y - p)^2) / sum((y - mean(y))^2)
 long <- melt(d[, .(group = as.character(group), fold, target,
                    global = pred_global, per_group = pred_group)],
              measure.vars = c("global", "per_group"),
@@ -305,5 +319,41 @@ comparison[, n_per_group := NULL]
 setnames(comparison, "n_global", "n")
 fwrite(comparison, file.path(out, "rf_group_comparison.csv"))
 print(comparison, digits = 3)
+
+# ---- Hybrid model: global for everyone, own model for employees -----------
+# Its cross-validated performance comes for free from the out-of-fold
+# predictions above. This is the estimate of R² on new data (slightly
+# optimistic: mtry and min_n were chosen on part of the same data).
+d[, pred_hybrid := fifelse(group == "employee", pred_group, pred_global)]
+hyb_fold <- rbind(
+  d[, .(group = "all", r2 = r2(target, pred_hybrid),
+        rmse = sqrt(mean((target - pred_hybrid)^2)),
+        mae = mean(abs(target - pred_hybrid))), by = fold],
+  d[, .(r2 = r2(target, pred_hybrid),
+        rmse = sqrt(mean((target - pred_hybrid)^2)),
+        mae = mean(abs(target - pred_hybrid))), by = .(group, fold)]
+)
+hybrid <- hyb_fold[, .(r2 = mean(r2), r2_sd = sd(r2), rmse = mean(rmse),
+                       rmse_sd = sd(rmse), mae = mean(mae), mae_sd = sd(mae)),
+                   by = group]
+fwrite(hybrid, file.path(out, "rf_hybrid_cv.csv"))
+saveRDS(d[, .(row, group, fold, target, pred_hybrid)],
+        file.path(out, "rf_hybrid_oof.rds"))
+print(hybrid, digits = 3)
+
+# Final hybrid fit on the whole learn set, predictions on the test set.
+test_raw <- readRDS("outputs/features/test_features.rds")
+test <- rf_prep(test_raw)
+glob <- fit_rf(d[, predictors(d), with = FALSE])
+emp <- fit_group(d, "employee")
+test[, target := predict(glob, align_levels(test, d))$predictions]
+is_emp <- test$group == "employee"
+test[is_emp, target := predict_group(emp, test[is_emp])]
+fwrite(data.table(person_id = test_raw$person_id, target = round(test$target, 2)),
+       file.path(out, "predictions.csv"))
+writeLines(sprintf(paste("Expected R² of the final model on new data: %.3f",
+                         "(5-fold cross-validation on the learn set, sd %.3f)"),
+                   hybrid[group == "all", r2], hybrid[group == "all", r2_sd]),
+           file.path(out, "estimate.txt"))
 
 cat("Written to", out, "\n")
