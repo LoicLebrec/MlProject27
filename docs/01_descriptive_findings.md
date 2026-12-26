@@ -21,7 +21,7 @@ longer version of that script that was trimmed to these three plots.
 
 ## Who is in the data
 
-- 25,024 persons, 52% female, ages 15 to 90+.
+- 25,024 individuals, 52% female, ages 15 to 90+.
 
 ## Links with the target (one variable at a time)
 

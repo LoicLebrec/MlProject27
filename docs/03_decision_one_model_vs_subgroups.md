@@ -7,7 +7,7 @@ The feature table is the same either way; this choice only affects training.
 ## One model for everyone
 
 For:
-- Uses all 25,024 persons. Patterns shared by every group (age, sex,
+- Uses all 25,024 individuals. Patterns shared by every group (age, sex,
   diploma, city, sport) are learned from the full data.
 - Simpler: one tuning run, one cross-validation, one model to explain.
 - Boosting and random forests split by group by themselves.

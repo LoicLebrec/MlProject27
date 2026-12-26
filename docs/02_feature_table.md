@@ -8,7 +8,7 @@ in R: it keeps column types and the leading zeros of `insee_code`.
 
 One row per person, core data plus all the other files.
 
-| Split | Persons | Columns |
+| Split | People  | Columns |
 |-------|---------|---------|
 | learn | 25,024 | 64 (with `target`) |
 | test  | 75,070 | 63 |
