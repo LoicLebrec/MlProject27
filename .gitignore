@@ -2,3 +2,5 @@
 /datasets/
 /outputs/
 *.png
+.Rproj.user
+/project-27-files/
