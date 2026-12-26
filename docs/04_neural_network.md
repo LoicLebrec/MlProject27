@@ -1,39 +1,13 @@
-# Decision: one model for everyone vs one model per subgroup
+# Designing the neural network
+The corresponding R file runs a fairly basic deep learning model, it hasn't been fine-tuned.
 
-> Working notes produced with an AI assistant (Claude). Not report text.
+# Target
+Deep learning is very unlikely to beat Random Forests, especially if they are gradient or XGBoosted.
+The neural network serves best as a comparison against other more classic models for what is possible.
 
-The feature table is the same either way; this choice only affects training.
+### SHOULD WE GO FURTHER WITH THE MACHINE LEARNING?
 
-## One model for everyone
+#Version 1:
+ReLu activation, 0.2 dropout, ADAM optimizer, batch sizes of 256 and 200 epoch
 
-For:
-- Uses all 25,024 individuals. Patterns shared by every group (age, sex,
-  diploma, city, sport) are learned from the full data.
-- Simpler: one tuning run, one cross-validation, one model to explain.
-- Boosting and random forests split by group by themselves.
-
-Against:
-- Many columns are `"none"` or NA for most persons (salary exists for about
-  9,600). Fine for boosting, less so for random forests or linear models.
-- One set of meta-parameters for every group.
-
-## One model per group (employee, other worker, retired, no job)
-
-For:
-- Each model only sees columns that exist for its group: cleaner answer to
-  the report question "what does each model receive".
-- Tuning per group.
-
-Against:
-- Smaller groups: "other workers" is about 1,400 persons, so overfitting
-  and unstable results.
-- Shared patterns re-learned on less data.
-- 4 tuning runs and 4 cross-validations, combined into one R² estimate.
-
-## Decision
-
-Start with one boosting model on everyone, with `group` as a column. The
-report must show results per subgroup anyway; if one group does clearly
-worse, add a separate model for that group and compare both with
-cross-validation. That comparison fits the oral slide "one decision that
-mattered, with the evidence".
+Holdout R2: 0.5024194 
