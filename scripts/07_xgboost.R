@@ -4,8 +4,9 @@
 # scored on the same 20% holdout as the random forest (same seed and split).
 # First try, untuned (learning rate 0.03, 31 leaves): holdout R² 0.652.
 # Needs outputs/features/learn_features.rds (scripts/04_build_features.R).
-# Run from the repo root: Rscript scripts/07_xgboost.R  (about 15 min)
-# Output: outputs/models/lgb_tuning.csv
+# Run from the repo root: Rscript scripts/07_xgboost.R  (about 20 min)
+# Output: outputs/models/lgb_{tuning,group_comparison,final_cv}.csv,
+#         lgb_final_oof.rds, predictions.csv, estimate.txt (final model)
 #
 # LightGBM handles missing values and categories itself: numeric NA are sent
 # to the side of each split that reduces the error most; categorical columns
@@ -71,3 +72,78 @@ hold[, pred := predict(m, as.matrix(x_hold))]
 r2 <- function(y, p) 1 - sum((y - p)^2) / sum((y - mean(y))^2)
 print(rbind(hold[, .(group = "all", r2 = r2(target, pred))],
             hold[, .(r2 = r2(target, pred)), by = group]), digits = 3)
+
+# ---- One model for everyone vs one per group, final model ------------------
+# 5-fold cross-validation on the whole learn set, folds stratified on
+# group x target decile, best setting above (same number of trees). Global:
+# one model, group as a column. Per group: one model per group, trained on
+# that group only. A group gets its own model in the final model only if it
+# wins in all 5 folds. Settings were chosen on the 80%, which overlaps these
+# folds: the clean check is the holdout R² above.
+set.seed(27)
+conv_all <- lgb.convert_with_rules(d[, !"target"])
+x_all <- as.matrix(conv_all$data)
+grp <- as.character(d$group)
+d[, dec := cut(target, quantile(target, 0:10 / 10), include.lowest = TRUE),
+  by = group]
+d[, fold := sample(rep_len(1:5, .N)), by = .(group, dec)]
+fit_lgb <- function(rows) {
+  ds <- lgb.Dataset(x_all[rows, ], label = d$target[rows],
+                    categorical_feature = cats,
+                    params = list(feature_pre_filter = FALSE))
+  lgb.train(params, ds, nrounds = best$trees, verbose = -1)
+}
+d[, `:=`(pred_global = NA_real_, pred_group = NA_real_)]
+for (f in 1:5) {
+  tr <- which(d$fold != f); te <- which(d$fold == f)
+  d[te, pred_global := predict(fit_lgb(tr), x_all[te, ])]
+  for (g in unique(grp)) {
+    te_g <- te[grp[te] == g]
+    d[te_g, pred_group := predict(fit_lgb(tr[grp[tr] == g]), x_all[te_g, ])]
+  }
+  cat("Fold", f, "\n")
+}
+by_fold <- d[, .(global = r2(target, pred_global),
+                 per_group = r2(target, pred_group)), by = .(group, fold)]
+comparison <- by_fold[, .(global = mean(global), per_group = mean(per_group),
+                          folds_better = sum(per_group > global)), by = group]
+print(comparison, digits = 3)
+fwrite(comparison, "outputs/models/lgb_group_comparison.csv")
+
+own <- comparison[folds_better == 5, as.character(group)]
+d[, pred_final := fifelse(group %in% own, pred_group, pred_global)]
+cv <- rbind(d[, .(group = "all", r2 = r2(target, pred_final),
+                  rmse = sqrt(mean((target - pred_final)^2)),
+                  mae = mean(abs(target - pred_final))), by = fold],
+            d[, .(r2 = r2(target, pred_final),
+                  rmse = sqrt(mean((target - pred_final)^2)),
+                  mae = mean(abs(target - pred_final))), by = .(group, fold)])
+final_cv <- cv[, .(r2 = mean(r2), r2_sd = sd(r2), rmse = mean(rmse),
+                   rmse_sd = sd(rmse), mae = mean(mae), mae_sd = sd(mae)),
+               by = group]
+cat("Groups with their own model:", if (length(own)) own else "none", "\n")
+print(final_cv, digits = 3)
+fwrite(final_cv, "outputs/models/lgb_final_cv.csv")
+saveRDS(d[, .(group, fold, target, pred = pred_final)],
+        "outputs/models/lgb_final_oof.rds")
+
+# Final model on the whole learn set, predictions on the test set.
+test_raw <- readRDS("outputs/features/test_features.rds")
+te <- copy(test_raw)
+te[, (lgl) := lapply(.SD, as.integer), .SDcols = lgl]
+x_test <- as.matrix(lgb.convert_with_rules(te[, colnames(x_all), with = FALSE],
+                                           rules = conv_all$rules)$data)
+all_rows <- seq_len(nrow(d))
+pred <- predict(fit_lgb(all_rows), x_test)
+for (g in own) {
+  i <- which(test_raw$group == g)
+  pred[i] <- predict(fit_lgb(all_rows[grp == g]), x_test[i, ])
+}
+fwrite(data.table(person_id = test_raw$person_id, target = round(pred, 2)),
+       "outputs/models/predictions.csv")
+writeLines(sprintf(paste("Expected R² of the final model on new data: %.3f",
+                         "(5-fold cross-validation on the learn set, sd %.3f;",
+                         "20%% holdout never used for any choice: %.3f)"),
+                   final_cv[group == "all", r2], final_cv[group == "all", r2_sd],
+                   r2(hold$target, hold$pred)),
+           "outputs/models/estimate.txt")
