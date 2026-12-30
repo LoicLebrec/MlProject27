@@ -96,7 +96,7 @@ fwrite(metrics, file.path(out, "rf_metrics.csv"))
 print(metrics, digits = 3)
 
 # ---- Tuning: mtry, min_n ---------------------------------------------------
-# Scored by out-of-bag R² on the 80% (free cross-validation: each person is
+# Scored by out-of-bag R² on the 80% (free cross-validation: each individual is
 # predicted by the trees that did not see them). A log target was tested the
 # same way: no gain (best OOB R² 0.594 both ways), so the raw target is kept.
 grid <- CJ(mtry = c(10, 20, 30, 40, 50), min_n = c(5, 10, 20))
@@ -217,9 +217,9 @@ ggsave(file.path(out, "rf_association.png"), p_cor, width = 10, height = 9,
 # - 5-fold cross-validation on the whole learn set, folds stratified on
 #   group x target decile. Both approaches use exactly the same folds, so
 #   every person gets one out-of-fold prediction from each.
-# - Global: one forest on all training persons, with group as a column.
+# - Global: one forest on all training observations, with group as a column.
 # - Per group: one forest per group, trained only on that group's
-#   training persons; columns that are constant inside the group (e.g.
+#   training person_id; columns that are constant inside the group (e.g.
 #   every job column for the retired) are dropped.
 # - Same ranger settings for both (500 trees, tuned mtry and min_n), so the
 #   only difference is the split by group.
