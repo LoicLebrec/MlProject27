@@ -25,3 +25,7 @@ which could potentially explain why its performance is better (could use a confu
 METRICS - R2: 0.671, RMSE: 14.5
 
 ## WHAT TO ADD
+
+Stacking ?
+Run the data on the XGBoosted RF with new datasets?
+Look at rebalancing?
