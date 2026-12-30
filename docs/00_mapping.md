@@ -26,6 +26,6 @@ METRICS - R2: 0.671, RMSE: 14.5
 
 ## WHAT TO ADD
 
-Stacking ?
+Stacking ? - tried, it seems to be overfitting like crazy
 Run the data on the XGBoosted RF with new datasets?
 Look at rebalancing?
