@@ -1,10 +1,12 @@
 # Load all data files. Everything is read as text first so codes keep their
 # leading zeros (insee_code "01001", department "01"), then numeric columns
-# are converted. Run scripts from the repo root.
+# are converted. Run scripts from the repo root. Data files go in data/
+# (fallback: ../project-27-files, or set ML27_DATA_DIR).
 
 suppressPackageStartupMessages(library(data.table))
 
-data_dir <- Sys.getenv("ML27_DATA_DIR", unset = "../project-27-files")
+data_dir <- Sys.getenv("ML27_DATA_DIR",
+                       unset = if (dir.exists("data")) "data" else "../project-27-files")
 
 read_csv <- function(name) {
   d <- fread(file.path(data_dir, paste0(name, ".csv")),

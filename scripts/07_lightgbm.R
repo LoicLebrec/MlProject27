@@ -4,9 +4,11 @@
 # scored on the same 20% holdout as the random forest (same seed and split).
 # First try, untuned (learning rate 0.03, 31 leaves): holdout R² 0.652.
 # Needs outputs/features/learn_features.rds (scripts/04_build_features.R).
-# Run from the repo root: Rscript scripts/07_xgboost.R  (about 20 min)
+# Run from the repo root: Rscript scripts/07_lightgbm.R  (about 20 min)
 # Output: outputs/models/lgb_{tuning,group_comparison,final_cv}.csv,
-#         lgb_final_oof.rds, predictions.csv, estimate.txt (final model)
+#         lgb_final_oof.rds, predictions.csv, estimate.txt (final model),
+#         lgb_{pred_vs_actual,residuals,shap_beeswarm,shap_waterfall_*}.png,
+#         lgb_shap_importance.csv, lgb_largest_errors.csv (assessment)
 #
 # LightGBM handles missing values and categories itself: numeric NA are sent
 # to the side of each split that reduces the error most; categorical columns
@@ -16,9 +18,12 @@
 suppressPackageStartupMessages({
   library(data.table)
   library(lightgbm)
+  library(ggplot2)
+  library(shapviz)
 })
 
 d <- readRDS("outputs/features/learn_features.rds")
+ids <- d$person_id
 d[, c("person_id", "insee_code", "job_description", "ret_job_description",
       "club", "job_log_salary", "log_retirement_pay", "log_city_population",
       "X", "Y") := NULL]
@@ -134,16 +139,70 @@ te[, (lgl) := lapply(.SD, as.integer), .SDcols = lgl]
 x_test <- as.matrix(lgb.convert_with_rules(te[, colnames(x_all), with = FALSE],
                                            rules = conv_all$rules)$data)
 all_rows <- seq_len(nrow(d))
-pred <- predict(fit_lgb(all_rows), x_test)
+final <- fit_lgb(all_rows)
+pred <- predict(final, x_test)
 for (g in own) {
   i <- which(test_raw$group == g)
   pred[i] <- predict(fit_lgb(all_rows[grp == g]), x_test[i, ])
 }
 fwrite(data.table(person_id = test_raw$person_id, target = round(pred, 2)),
        "outputs/models/predictions.csv")
-writeLines(sprintf(paste("Expected R² of the final model on new data: %.3f",
-                         "(5-fold cross-validation on the learn set, sd %.3f;",
-                         "20%% holdout never used for any choice: %.3f)"),
-                   final_cv[group == "all", r2], final_cv[group == "all", r2_sd],
-                   r2(hold$target, hold$pred)),
+# estimate.txt: a single number (brief section 3.2), the 5-fold CV R².
+writeLines(sprintf("%.3f", final_cv[group == "all", r2]),
            "outputs/models/estimate.txt")
+cat(sprintf("Estimate: CV R2 %.3f (sd %.3f), holdout R2 %.3f\n",
+            final_cv[group == "all", r2], final_cv[group == "all", r2_sd],
+            r2(hold$target, hold$pred)))
+
+# ---- Assessment of the final model ----------------------------------------
+# Plots and errors use the out-of-fold predictions above: each person is
+# predicted by a model that never saw them, so they behave like new data.
+# SHAP values come from the final model (all learn data), for interpretation.
+out <- "outputs/models"
+d[, `:=`(person_id = ids, resid = target - pred_final)]
+
+p <- ggplot(d, aes(pred_final, target)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_abline(colour = "red") +
+  scale_x_log10() + scale_y_log10() +
+  labs(x = "Predicted (log scale)", y = "Actual (log scale)",
+       title = "Out-of-fold predictions vs actual values")
+ggsave(file.path(out, "lgb_pred_vs_actual.png"), p, width = 6, height = 6, dpi = 150)
+
+p <- ggplot(d, aes(pred_final, resid)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_hline(yintercept = 0, colour = "red") +
+  geom_smooth(se = FALSE, colour = "blue", method = "gam") +
+  scale_x_log10() +
+  labs(x = "Predicted (log scale)", y = "Residual (actual - predicted)",
+       title = "Residuals vs predicted values (out-of-fold)")
+ggsave(file.path(out, "lgb_residuals.png"), p, width = 7, height = 5, dpi = 150)
+
+# SHAP on 2,000 random persons for the beeswarm, plus the 3 largest errors.
+set.seed(27)
+worst <- order(-abs(d$resid))
+rows <- unique(c(sample(nrow(d), 2000), worst[1:3]))
+sv <- shapviz(final, X_pred = x_all[rows, ],
+              X = d[rows, colnames(x_all), with = FALSE])
+ggsave(file.path(out, "lgb_shap_beeswarm.png"),
+       sv_importance(sv, kind = "beeswarm", max_display = 15),
+       width = 8, height = 6, dpi = 150)
+for (k in 1:3) {
+  ggsave(file.path(out, sprintf("lgb_shap_waterfall_%d.png", k)),
+         sv_waterfall(sv, row_id = match(worst[k], rows), max_display = 12),
+         width = 8, height = 5, dpi = 150)
+}
+imp <- data.table(variable = colnames(x_all),
+                  mean_abs_shap = colMeans(abs(get_shap_values(sv))))
+setorder(imp, -mean_abs_shap)
+fwrite(imp, file.path(out, "lgb_shap_importance.csv"))
+print(head(imp, 15), digits = 3)
+
+# 20 largest errors, with the main variables to read who they are.
+keep <- c("person_id", "group", "target", "pred_final", "resid",
+          head(imp$variable, 8))
+errors <- d[worst[1:20], ..keep]
+fwrite(errors, file.path(out, "lgb_largest_errors.csv"))
+print(errors, digits = 3)
+cat("Share of residuals > 0 among the 1% largest errors:",
+    round(mean(d$resid[worst[1:round(0.01 * nrow(d))]] > 0), 2), "\n")
