@@ -2,7 +2,7 @@
 # on out-of-fold predictions.
 # Needs outputs/features/{learn,test}_features.rds (04_build_features.R),
 #       outputs/models/rf_tuning.csv               (05_random_forest.R),
-#       outputs/models/xgb_tuning.csv              (07_xgboost.R).
+#       outputs/models/xgb_tuning.csv              (08_xgboost.R).
 
 # Method
 #   1. Same 80/20 split as the other scripts.

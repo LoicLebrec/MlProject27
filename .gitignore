@@ -3,4 +3,13 @@
 /outputs/
 *.png
 .Rproj.user
-/project-27-files/ml-project-group-27.zip
+/project-27-files/
+ml-project-group-27.zip
+
+# LaTeX report: source and build files
+/report/
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz

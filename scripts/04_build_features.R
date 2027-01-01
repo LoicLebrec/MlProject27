@@ -158,3 +158,37 @@ for (split in c("learn", "test")) {
   cat(sprintf("%s: %d persons x %d columns\n", split, nrow(f), ncol(f)))
   print(f[, .N, by = group][order(-N)])
 }
+
+# ---- External data: INSEE commune indicators ---------------------------------
+# Source: INSEE, "Comparateur de territoires" export (Melodi catalogue,
+# geography 2026), file external/comparateur.csv in the data folder.
+# Census 2023 (and 2012 for growth), Flores 2024 (establishments),
+# Filosofi 2023 (income, poverty; empty when INSEE hides it for small
+# communes, CONF_STATUS = C). Tested in CV, not kept in the final model.
+# Output: outputs/features/commune_external.rds (one row per commune)
+ext <- fread(file.path(data_dir, "external", "comparateur.csv"),
+             colClasses = "character")[GEO_OBJECT %in% c("COM", "ARM") & !grepl("XX", GEO)]
+ext[, v := as.numeric(OBS_VALUE)]
+ext[, key := paste(TAB_MEASURE, TIME_PERIOD, sep = "_")]
+w <- dcast(ext, GEO ~ key, value.var = "v", fun.aggregate = sum, fill = NA)
+units_50 <- paste0("UNIT_LOC_NUMBER_EMPL_", c("E50T99", "E100T199",
+                                               "E200T499", "E_GE500"), "_2024")
+com <- w[, .(insee_code = GEO,
+  com_density            = POP_2023 / SUP_2023,
+  com_pop_growth         = POP_2023 / POP_2012 - 1,
+  com_jobs_per_resident  = NBEMP_EMPFORM_2_2023 / POP_AGE_Y15T64_2023,
+  com_estab_per_1000     = 1000 * UNIT_LOC_2024 / POP_2023,
+  com_share_agri         = UNIT_LOC_ACTIVITY_AZ_2024 / UNIT_LOC_2024,
+  com_share_industry     = UNIT_LOC_ACTIVITY_BE_2024 / UNIT_LOC_2024,
+  com_share_construction = UNIT_LOC_ACTIVITY_FZ_2024 / UNIT_LOC_2024,
+  com_share_services     = UNIT_LOC_ACTIVITY_GU_2024 / UNIT_LOC_2024,
+  com_share_public       = UNIT_LOC_ACTIVITY_OQ_2024 / UNIT_LOC_2024,
+  com_share_estab_50plus = rowSums(.SD) / UNIT_LOC_2024,
+  com_median_income      = MED_SL_2023,
+  com_poverty_rate       = PR_MD60_2023,
+  com_owner_share        = DWELLINGS_OCS_DW_MAIN_TSH_100_2023 / DWELLINGS_OCS_DW_MAIN_2023,
+  com_second_home_share  = DWELLINGS_OCS_DW_SEC_DW_OCC_2023 / DWELLINGS_2023,
+  com_vacancy_share      = DWELLINGS_OCS_DW_VAC_2023 / DWELLINGS_2023),
+  .SDcols = units_50]
+saveRDS(com, file.path(out, "commune_external.rds"))
+cat("commune_external:", nrow(com), "communes\n")

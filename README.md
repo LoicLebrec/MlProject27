@@ -12,7 +12,8 @@ Final model: LightGBM, one model for everyone (`scripts/07_lightgbm.R`).
 ## Running the code
 
 R 4.x, from this folder (the one holding `scripts/`). The data files of the
-project are in `data/`. No package is installed by the code. Packages:
+project are in `data/`; the external INSEE file
+(*Comparateur de territoires*) is in `data/external/comparateur.csv`. No package is installed by the code. Packages:
 data.table, ggplot2, scales, ranger, lightgbm, xgboost, shapviz, recipes,
 brulee (with torch), future.apply.
 
@@ -27,6 +28,8 @@ brulee (with torch), future.apply.
 | `06_neural_net.R` | Neural network, tuning | `outputs/models/nn_*` |
 | `07_lightgbm.R` | **Final model**: tuning, CV estimate, predictions, assessment | `outputs/models/lgb_*`, `predictions.csv`, `estimate.txt` |
 | `08_xgboost.R` | XGBoost, for comparison | `outputs/models/xgb_*` |
+| `09_stacking.R` | Stacking of XGBoost, random forest and elastic net (needs 05 and 08) | `outputs/models/stack_*` |
+| `10_make_zip.R` | Submission zip, run last | `ml-project-group-27.zip` |
 
 Run them in order: `Rscript scripts/04_build_features.R`, then any of 05-08
-(07 takes about 20 minutes). 01-03 are optional.
+(07 takes about 20 minutes), 09 after 05 and 08, and 10 last. 01-03 are optional.
